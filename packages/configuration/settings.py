@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
@@ -84,6 +85,22 @@ class Settings(BaseSettings):
         allow_inf_nan=False,
         validation_alias="ALPHADESK_STANDALONE_MINIMUM_SIGNAL_SCORE",
     )
+
+    managed_quality_agent_ids_csv: str = Field(
+        default="", validation_alias="ALPHADESK_MANAGED_QUALITY_AGENT_IDS"
+    )
+
+    @field_validator("managed_quality_agent_ids_csv")
+    @classmethod
+    def normalize_managed_quality_agent_ids(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        ids = [part.strip() for part in value.split(",")]
+        if len(ids) != len(set(ids)) or any(
+            not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", agent_id) for agent_id in ids
+        ):
+            raise ValueError("Managed quality agent IDs must be unique and well formed")
+        return ",".join(ids)
 
     @field_validator("mode", mode="before")
     @classmethod

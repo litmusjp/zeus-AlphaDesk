@@ -347,3 +347,97 @@ def test_public_assessment_policy_input_cannot_bypass_relationship_validation():
                 "managed_quality_override": True,
             }
         )
+
+
+def test_agent_quality_isolated_under_one_key():
+    client, row, _, _ = _gate_client()
+    client.app.state.settings.managed_quality_agent_ids_csv = "headline,benchmark-one,benchmark-two"
+    row.quality_settings = {
+        "minimum_signal_score": "30",
+        "minimum_catalyst_confidence": "0.15",
+        "require_price_action_confirmation": True,
+    }
+    row.quality_revision = 8
+    agent = {"X-AlphaDesk-Agent-ID": "benchmark-one"}
+    scoped = client.get(BASE, headers=agent).json()
+    assert scoped["agent_id"] == "benchmark-one"
+    assert scoped["revision"] == 8
+    payload = {
+        **scoped["effective"],
+        "require_price_action_confirmation": False,
+        "expected_revision": 8,
+    }
+    response = client.put(BASE, headers={**HEADERS, **agent}, json=payload)
+    assert response.status_code == 200
+    assert response.json()["revision"] == 9
+    assert not client.get(BASE, headers=agent).json()["effective"][
+        "require_price_action_confirmation"
+    ]
+    for agent_id in ("headline", "benchmark-two", "unknown"):
+        other = client.get(BASE, headers={"X-AlphaDesk-Agent-ID": agent_id}).json()
+        assert other["agent_id"] == (None if agent_id == "unknown" else agent_id)
+        assert other["revision"] == 8
+        assert other["effective"]["require_price_action_confirmation"]
+    assert client.get(BASE).json()["revision"] == 8
+    assert client.put(BASE, headers={**HEADERS, **agent}, json=payload).status_code == 409
+    assert client.get(BASE, headers={"X-AlphaDesk-Agent-ID": "bad id"}).status_code == 503
+
+
+@pytest.mark.parametrize("updated_agent", ["benchmark-one", "benchmark-two"])
+def test_agent_assessment_only_invalidated_by_its_own_settings_update(updated_agent):
+    from tests.api.test_standalone_assessment import _passing_evidence, trade
+
+    client, row, _, _ = _gate_client()
+    client.app.state.settings.managed_quality_agent_ids_csv = "headline,benchmark-one,benchmark-two"
+    row.quality_settings = {
+        "minimum_signal_score": "25",
+        "minimum_catalyst_confidence": "0.15",
+        "require_price_action_confirmation": True,
+    }
+    row.quality_revision = 8
+    started, release = threading.Event(), threading.Event()
+    agent = {"X-AlphaDesk-Agent-ID": "benchmark-one"}
+
+    class Provider:
+        async def get_evidence(self, proposal):
+            started.set()
+            await asyncio.to_thread(release.wait, 3)
+            return _passing_evidence(proposal)
+
+    client.app.state.trade_assessment_provider_factory = lambda _key: Provider()
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(
+            response=client.post("/api/v2/option-trade-assessments", json=trade(), headers=agent)
+        )
+    )
+    worker.start()
+    try:
+        assert started.wait(2)
+        response = client.put(
+            BASE,
+            headers={**HEADERS, "X-AlphaDesk-Agent-ID": updated_agent},
+            json={
+                **row.quality_settings,
+                "require_price_action_confirmation": False,
+                "expected_revision": 8,
+            },
+        )
+        assert response.status_code == 200
+    finally:
+        release.set()
+        worker.join(4)
+    assert not worker.is_alive()
+    body = result["response"].json()
+    assert body["agent_id"] == "benchmark-one"
+    changed = updated_agent == "benchmark-one"
+    assert body["managed_quality_settings"]["revision"] == (9 if changed else 8)
+    assert (
+        body["managed_quality_settings"]["effective"]["require_price_action_confirmation"]
+        is not changed
+    )
+    if changed:
+        assert body["decision"] == "UNAVAILABLE"
+        assert body["blocking_reasons"] == ["managed_quality_policy_changed"]
+    else:
+        assert body["decision"] != "UNAVAILABLE"
