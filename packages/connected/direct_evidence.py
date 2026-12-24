@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from packages.connected.benchmark_inputs import BenchmarkInputCache, BenchmarkInputs
 from packages.domain.options import Greeks, OptionContract, OptionQuote
 from packages.domain.workflow import CatalystFeatures
 
@@ -243,8 +244,13 @@ class DirectEvidenceProvider:
     def __init__(self, key: str, secret: str, *, transport=None):
         self._headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
         self._transport = transport
+        self._benchmark_inputs = BenchmarkInputCache(self._headers, transport=transport)
         self._inflight: dict[tuple[str, ...], asyncio.Task[TradeEvidence]] = {}
         self._cache: OrderedDict[tuple[str, ...], tuple[float, TradeEvidence]] = OrderedDict()
+
+    def get_benchmark_inputs(self) -> BenchmarkInputs | None:
+        """Return cached shadow inputs immediately, starting a bounded refresh on a miss."""
+        return self._benchmark_inputs.get()
 
     async def get_evidence(self, trade) -> TradeEvidence:
         symbols = tuple(sorted(leg.symbol for leg in trade.legs))

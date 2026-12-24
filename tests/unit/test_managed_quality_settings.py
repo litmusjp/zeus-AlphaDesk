@@ -441,3 +441,30 @@ def test_agent_assessment_only_invalidated_by_its_own_settings_update(updated_ag
         assert body["blocking_reasons"] == ["managed_quality_policy_changed"]
     else:
         assert body["decision"] != "UNAVAILABLE"
+
+
+def test_benchmark_failure_is_shadow_only_and_headerless_is_unchanged():
+    from tests.api.test_standalone_assessment import _passing_evidence, trade
+
+    client, _, _, _ = _gate_client()
+    client.app.state.settings.managed_quality_agent_ids_csv = "bench-fixture"
+    client.app.state.settings.shadow_barometer_agent_id = "bench-fixture"
+
+    class Provider:
+        async def get_evidence(self, proposal):
+            return _passing_evidence(proposal)
+
+        def get_benchmark_inputs(self):
+            raise RuntimeError("fixture shadow failure")
+
+    client.app.state.trade_assessment_provider_factory = lambda _key: Provider()
+    url = "/api/v2/option-trade-assessments"
+    baseline = client.post(url, json=trade()).json()
+    scoped = client.post(
+        url, json=trade(), headers={"X-AlphaDesk-Agent-ID": "bench-fixture"}
+    ).json()
+    assert "benchmark_check" not in baseline
+    assert scoped["benchmark_check"]["status"] == "DATA_BLOCK"
+    assert scoped["benchmark_check"]["reason"] == "shadow_input_unavailable"
+    for name in ("decision", "signal_score", "blocking_reasons"):
+        assert scoped[name] == baseline[name]

@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from apps.api.routes.agent import AgentKeyContext, require_agent_key
 from packages.connected.assessment_policy import AssessmentPolicy
+from packages.connected.benchmark_rules import evaluate_benchmark
 from packages.connected.direct_evidence import DirectEvidenceProvider, EvidenceUnavailable
 from packages.connected.managed_review_gate import (
     ManagedQualitySettings,
@@ -357,6 +358,65 @@ async def write_managed_review_gate(
     return result
 
 
+def _shadow_role(request: Request, agent_id: str | None) -> str | None:
+    if agent_id is None:
+        return None
+    settings = request.app.state.settings
+    matches = [
+        role
+        for role, assigned in (
+            ("barometer", settings.shadow_barometer_agent_id),
+            ("yardstick", settings.shadow_yardstick_agent_id),
+        )
+        if assigned == agent_id
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _shadow_receipt(role: str, trade: TradeRequest, provider: Any, evidence: Any) -> dict[str, Any]:
+    default = {
+        "status": "DATA_BLOCK",
+        "rule_version": "shadow-benchmark-v1",
+        "session_date": None,
+        "inputs": {},
+        "sources": {},
+        "reason": "shadow_input_unavailable",
+    }
+    try:
+        snapshot = provider.get_benchmark_inputs() if provider is not None else None
+        if snapshot is None:
+            return default
+        delta = None
+        sources = snapshot.provenance.copy()
+        if role == "yardstick" and evidence is not None and len(trade.legs) == 1:
+            now = datetime.now(UTC)
+            exact = [item for item in evidence.contracts if item.symbol == trade.legs[0].symbol]
+            if len(exact) == 1 and exact[0].tradable and exact[0].quote.greeks:
+                quoted_at = exact[0].quote.quoted_at
+                greeks_at = evidence.greeks_at
+                if (
+                    greeks_at is not None
+                    and 0 <= (now - quoted_at).total_seconds() <= 120
+                    and 0 <= (now - greeks_at).total_seconds() <= 120
+                    and evidence.greeks_source
+                ):
+                    delta = exact[0].quote.greeks.delta
+                    sources["delta"] = evidence.greeks_source
+        return evaluate_benchmark(
+            agent_id=role,
+            session_dates=snapshot.session_dates,
+            spy_bars=snapshot.spy_bars,
+            vix_bars=snapshot.vix_bars,
+            proposal=trade,
+            delta=delta,
+            sources=sources,
+            as_of=snapshot.session,
+        )
+    except Exception:
+        # Shadow telemetry cannot withhold or rewrite the authoritative assessment.
+        return default
+
+
 @router.post("/option-trade-assessments")
 async def assess_option_trade(
     trade: TradeRequest,
@@ -378,6 +438,9 @@ async def assess_option_trade(
         result["agent_id"] = None
         return result
     policy = await standalone_policy(request, key, quality)
+    shadow_role = _shadow_role(request, agent_id) if gate is not None else None
+    shadow_provider: Any = None
+    shadow_evidence: Any = None
 
     def scoped(
         result: dict[str, Any],
@@ -391,6 +454,10 @@ async def assess_option_trade(
                 result["managed_quality_settings"] = _quality_view(
                     used_policy.model_dump(mode="json"), used_quality, used_revision
                 )
+        if shadow_role is not None:
+            result["benchmark_check"] = _shadow_receipt(
+                shadow_role, trade, shadow_provider, shadow_evidence
+            )
         return result
 
     if gate and gate.enabled:
@@ -455,6 +522,7 @@ async def assess_option_trade(
     factory = getattr(request.app.state, "trade_assessment_provider_factory", None)
 
     async def run() -> dict[str, Any]:
+        nonlocal shadow_provider, shadow_evidence
         if factory is not None:
             provider = factory(key)
         else:
@@ -493,7 +561,11 @@ async def assess_option_trade(
                 if len(cache) >= 128:
                     cache.pop(next(iter(cache)))
                 cache[cache_key] = provider
+        if shadow_role is not None:
+            shadow_provider = provider
         evidence = await provider.get_evidence(trade)
+        if shadow_role is not None:
+            shadow_evidence = evidence
         return evaluate(trade, policy, evidence)
 
     try:

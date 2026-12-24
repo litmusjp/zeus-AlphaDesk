@@ -90,6 +90,13 @@ class Settings(BaseSettings):
         default="", validation_alias="ALPHADESK_MANAGED_QUALITY_AGENT_IDS"
     )
 
+    shadow_barometer_agent_id: str = Field(
+        default="", validation_alias="ALPHADESK_SHADOW_BAROMETER_AGENT_ID"
+    )
+    shadow_yardstick_agent_id: str = Field(
+        default="", validation_alias="ALPHADESK_SHADOW_YARDSTICK_AGENT_ID"
+    )
+
     @field_validator("managed_quality_agent_ids_csv")
     @classmethod
     def normalize_managed_quality_agent_ids(cls, value: str) -> str:
