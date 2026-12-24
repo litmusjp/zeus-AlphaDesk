@@ -1,0 +1,46 @@
+name: Scratch rollback proof
+on:
+  push:
+    branches: [fix/dec24-rollback-proof]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: scratch
+          POSTGRES_PASSWORD: scratch
+          POSTGRES_DB: scratch
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U scratch -d scratch"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      ALPHADESK_DATABASE_URL: postgresql+psycopg://scratch:scratch@localhost:5432/scratch
+      ALPHADESK_INFRASTRUCTURE_CHECKS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - run: uv sync --locked --all-groups
+      - name: Create 0025 database and seed override
+        run: |
+          uv run alembic upgrade 20261224_0025
+          uv run python rollback_proof.py seed
+      - name: Build exact rollback image
+        run: git archive 446e58d720c70b74307f669c4a2aba195cdc22a3 | docker build -t alphadesk-scratch-rollback -
+      - name: Boot rollback image and verify
+        run: |
+          docker run -d --name rollback-proof-nats --network host nats:2 -js
+          docker run -d --name rollback-proof-api --network host -e ALPHADESK_DATABASE_URL -e ALPHADESK_INFRASTRUCTURE_CHECKS alphadesk-scratch-rollback
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8000/health/live > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          uv run python rollback_proof.py verify || { docker logs rollback-proof-api; exit 1; }
