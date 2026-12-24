@@ -252,6 +252,9 @@ class DirectEvidenceProvider:
         """Return cached shadow inputs immediately, starting a bounded refresh on a miss."""
         return self._benchmark_inputs.get()
 
+    async def wait_benchmark_inputs(self, *, require_vix: bool = True) -> BenchmarkInputs | None:
+        return await self._benchmark_inputs.wait(require_vix=require_vix)
+
     async def get_evidence(self, trade) -> TradeEvidence:
         symbols = tuple(sorted(leg.symbol for leg in trade.legs))
         cached = self._cache.get(symbols)

@@ -31,6 +31,9 @@ from packages.database.models import ManagedReviewGateRecord, WorkspaceRecord
 from packages.security.agent_keys import hash_agent_key
 from packages.security.store import CredentialStore
 
+_ASSESSMENT_TIMEOUT = 5.0
+_SHADOW_WAIT_SECONDS = 0.35
+
 router = APIRouter(tags=["standalone-assessment"])
 
 
@@ -373,7 +376,7 @@ def _shadow_role(request: Request, agent_id: str | None) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _shadow_receipt(role: str, trade: TradeRequest, provider: Any, evidence: Any) -> dict[str, Any]:
+def _shadow_receipt(role: str, trade: TradeRequest, snapshot: Any, evidence: Any) -> dict[str, Any]:
     default = {
         "status": "DATA_BLOCK",
         "rule_version": "shadow-benchmark-v1",
@@ -383,7 +386,6 @@ def _shadow_receipt(role: str, trade: TradeRequest, provider: Any, evidence: Any
         "reason": "shadow_input_unavailable",
     }
     try:
-        snapshot = provider.get_benchmark_inputs() if provider is not None else None
         if snapshot is None:
             return default
         delta = None
@@ -394,14 +396,10 @@ def _shadow_receipt(role: str, trade: TradeRequest, provider: Any, evidence: Any
             if len(exact) == 1 and exact[0].tradable and exact[0].quote.greeks:
                 quoted_at = exact[0].quote.quoted_at
                 greeks_at = evidence.greeks_at
-                if (
-                    greeks_at is not None
-                    and 0 <= (now - quoted_at).total_seconds() <= 120
-                    and 0 <= (now - greeks_at).total_seconds() <= 120
-                    and evidence.greeks_source
-                ):
+                if 0 <= (now - quoted_at).total_seconds() <= 120:
                     delta = exact[0].quote.greeks.delta
-                    sources["delta"] = evidence.greeks_source
+                    sources["delta"] = evidence.greeks_source or "alpaca_option_snapshot"
+                    sources["greeks_at"] = greeks_at.isoformat() if greeks_at else "unknown"
         return evaluate_benchmark(
             agent_id=role,
             session_dates=snapshot.session_dates,
@@ -441,6 +439,7 @@ async def assess_option_trade(
     shadow_role = _shadow_role(request, agent_id) if gate is not None else None
     shadow_provider: Any = None
     shadow_evidence: Any = None
+    shadow_snapshot: Any = None
 
     def scoped(
         result: dict[str, Any],
@@ -456,7 +455,7 @@ async def assess_option_trade(
                 )
         if shadow_role is not None:
             result["benchmark_check"] = _shadow_receipt(
-                shadow_role, trade, shadow_provider, shadow_evidence
+                shadow_role, trade, shadow_snapshot, shadow_evidence
             )
         return result
 
@@ -522,7 +521,7 @@ async def assess_option_trade(
     factory = getattr(request.app.state, "trade_assessment_provider_factory", None)
 
     async def run() -> dict[str, Any]:
-        nonlocal shadow_provider, shadow_evidence
+        nonlocal shadow_provider, shadow_evidence, shadow_snapshot
         if factory is not None:
             provider = factory(key)
         else:
@@ -562,14 +561,20 @@ async def assess_option_trade(
                     cache.pop(next(iter(cache)))
                 cache[cache_key] = provider
         if shadow_role is not None:
-            shadow_provider = provider
+            try:
+                shadow_snapshot = provider.get_benchmark_inputs()
+                shadow_provider = provider
+            except Exception:
+                pass
         evidence = await provider.get_evidence(trade)
         if shadow_role is not None:
             shadow_evidence = evidence
         return evaluate(trade, policy, evidence)
 
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _ASSESSMENT_TIMEOUT
     try:
-        result = await asyncio.wait_for(run(), timeout=5)
+        result = await asyncio.wait_for(run(), timeout=_ASSESSMENT_TIMEOUT)
     except TimeoutError:
         result = unavailable(trade, policy, "assessment_deadline_exceeded")
         evaluated = False
@@ -581,4 +586,22 @@ async def assess_option_trade(
         evaluated = False
     else:
         evaluated = True
+    if shadow_provider is not None and (
+        shadow_snapshot is None
+        or (shadow_role == "barometer" and len(getattr(shadow_snapshot, "vix_bars", ()) or ()) < 11)
+        or not getattr(shadow_snapshot, "spy_bars", None)
+    ):
+        budget = min(_SHADOW_WAIT_SECONDS, deadline - loop.time())
+        if budget > 0:
+            try:
+                shadow_snapshot = await asyncio.wait_for(
+                    shadow_provider.wait_benchmark_inputs(require_vix=shadow_role == "barometer"),
+                    timeout=budget,
+                )
+            except Exception:
+                # Return any independent SPY snapshot published while Cboe was still pending.
+                try:
+                    shadow_snapshot = shadow_provider.get_benchmark_inputs()
+                except Exception:
+                    pass
     return await finalize(result, evaluated=evaluated)

@@ -90,3 +90,16 @@ def test_rejects_non_spy_and_non_atomic_spread():
         ]
     }
     assert run_rule(proposal=unequal)["status"] == "FAIL"
+
+
+def test_decimal_provider_values_are_finite_wire_numbers():
+    from decimal import Decimal
+
+    from packages.connected.benchmark_rules import _bars, _number
+
+    day = date(2026, 12, 22)
+    assert _number(Decimal("0.85"))
+    assert not _number(Decimal("NaN"))
+    assert _bars([{"date": day.isoformat(), "close": Decimal("17.35")}], [day]) == [
+        {"date": day.isoformat(), "close": 17.35}
+    ]

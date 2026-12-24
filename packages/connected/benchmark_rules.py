@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import re
 from datetime import date
+from decimal import Decimal
 from math import isfinite
 from typing import Any
 
@@ -22,7 +23,9 @@ def _get(value: Any, key: str, default: Any = None) -> Any:
 
 
 def _number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and isfinite(value)
+    return (
+        not isinstance(value, bool) and isinstance(value, (int, float, Decimal)) and isfinite(value)
+    )
 
 
 def _dates(values: Any) -> list[date]:
@@ -52,12 +55,12 @@ def _bars(rows: Any, expected: list[date], *, latest_open: bool = False) -> list
             or close <= 0
         ):
             raise ValueError("bars are missing, partial, invalid, or misaligned")
-        clean.append({"date": day.isoformat(), "close": close})
+        clean.append({"date": day.isoformat(), "close": float(close)})
     if latest_open:
         opening = _get(rows[-1], "open")
         if not _number(opening) or opening <= 0:
             raise ValueError("latest SPY open is unavailable")
-        clean[-1]["open"] = opening
+        clean[-1]["open"] = float(opening)
     return clean
 
 
@@ -149,6 +152,7 @@ def evaluate_benchmark(
             except ValueError:
                 raise ValueError("invalid assessment date") from None
             dte = (expiry - assessment_date).days
+            delta = float(delta)
             result["inputs"].update(dte=dte, delta=delta)
             passed = 120 <= dte <= 180 and 0.75 <= delta <= 0.85
             result.update(
