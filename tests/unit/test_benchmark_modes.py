@@ -56,9 +56,10 @@ def test_mode_changes_are_isolated_cas_and_leave_quality_settings_unchanged():
 @pytest.mark.parametrize("agent", ["", "unknown", "5fb05d75-extra"])
 def test_rejects_unsupported_identity(agent):
     client, _ = configured_client()
-    assert client.get(BASE, headers=headers(agent)).status_code in (403, 422)
+    expected = 503 if not agent else 403
+    assert client.get(BASE, headers=headers(agent)).status_code == expected
     assert client.put(BASE, headers=headers(agent, "operator-control"),
-                      json={"mode": "off", "expected_revision": 1}).status_code in (403, 422)
+                      json={"mode": "off", "expected_revision": 1}).status_code == expected
 
 
 @pytest.mark.parametrize("control", [None, "wrong-control"])
