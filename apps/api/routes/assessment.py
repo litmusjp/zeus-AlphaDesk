@@ -38,6 +38,26 @@ router = APIRouter(tags=["standalone-assessment"])
 
 
 _AGENT_HEADER = "X-AlphaDesk-Agent-ID"
+_BENCHMARK_AGENTS = {"5fb05d75", "b1823ad9"}
+_MODES = ("off", "shadow", "enforce")
+# Not a valid agent ID. Older builds ignore this entry and still read the unmodified quality rows.
+_MODE_KEY = ":benchmark_modes"
+
+
+def _benchmark_mode(request: Request, row: ManagedReviewGateRecord, agent_id: str | None) -> tuple[str | None, int]:
+    if agent_id not in _BENCHMARK_AGENTS:
+        return None, 1
+    entries = (getattr(row, "agent_quality_settings", None) or {}).get(_MODE_KEY, {})
+    if not isinstance(entries, dict):
+        raise ValueError("Invalid benchmark modes")
+    if agent_id not in entries:
+        return ("shadow" if _shadow_role(request, agent_id) else "off"), 1
+    entry = entries[agent_id]
+    if not isinstance(entry, dict) or set(entry) != {"mode", "revision"} or entry["mode"] not in _MODES:
+        raise ValueError("Invalid benchmark mode")
+    if type(entry["revision"]) is not int or entry["revision"] < 1:
+        raise ValueError("Invalid benchmark revision")
+    return entry["mode"], entry["revision"]
 
 
 def _requested_agent(request: Request) -> str | None:
@@ -87,11 +107,12 @@ async def _managed_control(
         hasattr(row, name) for name in ("workspace_id", "assessment_key_id", "enabled", "revision")
     ):
         return None, None, 1
-    gate = ManagedReviewGate(row.workspace_id, row.assessment_key_id, row.enabled, row.revision)
     try:
         settings, revision = _stored_quality(row, agent_id)
+        mode, mode_revision = _benchmark_mode(request, row, agent_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=503, detail="Managed quality policy is invalid") from None
+    gate = ManagedReviewGate(row.workspace_id, row.assessment_key_id, row.enabled, row.revision, mode, mode_revision)
     return gate, settings, revision
 
 
@@ -172,6 +193,53 @@ def _quality_view(
         }
     )
     return {"defaults": defaults, "effective": effective, "revision": revision}
+
+
+@router.get("/option-trade-assessments/managed-benchmark-mode")
+async def read_benchmark_mode(request: Request, response: Response, key: AgentKeyContext = Depends(require_agent_key)) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store, max-age=0"
+    agent_id = _requested_agent(request)
+    if agent_id not in _BENCHMARK_AGENTS:
+        raise HTTPException(status_code=403, detail="Benchmark agent required")
+    gate, _, _ = await _managed_control(request, key, agent_id)
+    if gate is None:
+        raise HTTPException(status_code=503, detail="Managed policy unavailable")
+    return {"agent_id": agent_id, "mode": gate.benchmark_mode, "revision": gate.benchmark_revision}
+
+
+@router.put("/option-trade-assessments/managed-benchmark-mode")
+async def write_benchmark_mode(
+    payload: dict[str, Any], request: Request, key: AgentKeyContext = Depends(require_agent_key),
+    control_key: str | None = Header(default=None, alias="X-AlphaDesk-Control-Key"),
+) -> dict[str, Any]:
+    agent_id = _requested_agent(request)
+    if agent_id not in _BENCHMARK_AGENTS or not control_key:
+        raise HTTPException(status_code=403, detail="Scoped benchmark operator required")
+    if (set(payload) != {"mode", "expected_revision"} or payload["mode"] not in _MODES
+            or type(payload["expected_revision"]) is not int or payload["expected_revision"] < 1):
+        raise HTTPException(status_code=422, detail="Invalid benchmark mode or revision")
+    async with request.app.state.database.sessions.begin() as session:
+        row = await session.scalar(select(ManagedReviewGateRecord).where(
+            ManagedReviewGateRecord.workspace_id == key.workspace_id,
+            ManagedReviewGateRecord.assessment_key_id == key.key_id,
+        ).with_for_update())
+        if row is None or row.control_key_hash != hash_agent_key(control_key):
+            raise HTTPException(status_code=403, detail="Control credential is not bound to this managed connection")
+        try:
+            _stored_quality(row, agent_id)
+            mode, revision = _benchmark_mode(request, row, agent_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=503, detail="Invalid managed policy") from None
+        if revision != payload["expected_revision"]:
+            raise HTTPException(status_code=409, detail="Stale benchmark revision")
+        if mode != payload["mode"]:
+            revision += 1
+            overrides = getattr(row, "agent_quality_settings", None) or {}
+            row.agent_quality_settings = {**overrides, _MODE_KEY: {
+                **overrides.get(_MODE_KEY, {}), agent_id: {"mode": payload["mode"], "revision": revision}
+            }}
+            row.updated_at = datetime.now(UTC)
+    return {"agent_id": agent_id, "mode": payload["mode"], "revision": revision}
 
 
 @router.get("/option-trade-assessments/managed-quality-settings")
@@ -437,6 +505,10 @@ async def assess_option_trade(
         return result
     policy = await standalone_policy(request, key, quality)
     shadow_role = _shadow_role(request, agent_id) if gate is not None else None
+    if gate and gate.benchmark_mode == "off":
+        shadow_role = None
+    if gate and gate.benchmark_mode == "shadow":
+        shadow_role = "barometer" if agent_id == "5fb05d75" else "yardstick"
     shadow_provider: Any = None
     shadow_evidence: Any = None
     shadow_snapshot: Any = None
@@ -453,12 +525,19 @@ async def assess_option_trade(
                 result["managed_quality_settings"] = _quality_view(
                     used_policy.model_dump(mode="json"), used_quality, used_revision
                 )
+        if gate and gate.benchmark_mode is not None:
+            result["benchmark_mode"] = gate.benchmark_mode
+            result["replaced_checks"] = []
         if shadow_role is not None:
             result["benchmark_check"] = _shadow_receipt(
                 shadow_role, trade, shadow_snapshot, shadow_evidence
             )
         return result
 
+    if gate and gate.benchmark_mode == "enforce":
+        return scoped(managed_assessment(
+            unavailable(trade, policy, "benchmark_enforcement_unavailable"), gate, evaluated=False
+        ))
     if gate and gate.enabled:
         result = managed_assessment(
             unavailable(trade, policy, "human_approval_required"), gate, evaluated=False
@@ -499,7 +578,9 @@ async def assess_option_trade(
             return scoped(value)
         if current_gate.enabled:
             return scoped(managed_assessment(result, current_gate, evaluated=evaluated))
-        if current_quality_revision != quality_revision or current_quality != quality:
+        if (current_quality_revision != quality_revision or current_quality != quality
+                or current_gate.benchmark_mode != gate.benchmark_mode
+                or current_gate.benchmark_revision != gate.benchmark_revision):
             current_policy = await standalone_policy(request, key, current_quality)
             changed = unavailable(trade, current_policy, "managed_quality_policy_changed")
             changed["blocking_reasons"] = ["managed_quality_policy_changed"]

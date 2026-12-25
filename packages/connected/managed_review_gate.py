@@ -16,6 +16,8 @@ class ManagedReviewGate:
     assessment_key_id: UUID
     enabled: bool
     revision: int
+    benchmark_mode: str | None = None
+    benchmark_revision: int = 1
 
 
 class ManagedQualitySettings(BaseModel):
