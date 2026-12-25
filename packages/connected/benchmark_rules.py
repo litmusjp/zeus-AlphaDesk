@@ -8,14 +8,92 @@ from __future__ import annotations
 
 import itertools
 import re
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite
 from typing import Any
+from zoneinfo import ZoneInfo
 
 _BAROMETER = "barometer"
 _YARDSTICK = "yardstick"
 _OCC = re.compile(r"^([A-Z0-9]{1,6})(\d{6})([CP])(\d{8})$")
+REPLACED_CHECKS = (
+    "minimum_signal_score",
+    "minimum_catalyst_confidence",
+    "require_price_action_confirmation",
+)
+_QUALITY_CODES = {
+    "minimum_signal_score",
+    "score_below_threshold",
+    "weak_catalyst_confidence",
+    "price_action_not_confirming",
+    "price_action_confirmation_policy",
+}
+
+
+def enforce_benchmark(result: dict[str, Any], benchmark: dict[str, Any]) -> None:
+    """Apply a completed check to the existing assessment without recalculating its score."""
+    if benchmark.get("status") == "PASS":
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        try:
+            completed = date.fromisoformat(benchmark["session_date"])
+            current = benchmark["as_of_session"] == today.isoformat() and completed <= today
+        except (TypeError, KeyError, ValueError):
+            current = False
+        if not current:
+            benchmark.update(status="DATA_BLOCK", reason="stale_or_missing_benchmark_session")
+    if result["decision"] == "UNAVAILABLE":
+        return
+    status = benchmark.get("status")
+    if status != "PASS":
+        missing = status != "FAIL"
+        result["decision"] = "UNAVAILABLE" if missing else "FAIL"
+        result["retryable"] = missing
+        result["blocking_reasons"].append(
+            "benchmark_data_unavailable" if missing else "benchmark_failed"
+        )
+        result["remediation"].append(
+            benchmark.get("reason") or "Benchmark evidence is unavailable."
+        )
+        return
+
+    # The evaluator reports the minimum score twice, once as a strategy check and
+    # again as a catalyst reason. Preserve every check outside this explicit set.
+    checks = [c for c in result["checks"] if c["code"] not in _QUALITY_CODES]
+    if not checks or not any(c["code"] == "minimum_signal_score" for c in result["checks"]):
+        return
+    # Standalone normally delegates its numeric cap to OP2. Keep that independent
+    # broker limit and also apply the configured assessment spread ceiling here.
+    limit = Decimal(str(result["policy_snapshot"]["execution_max_spread_ratio"]))
+    for index, quote in enumerate(result["option_quotes"]):
+        ratio = Decimal(quote["spread_ratio"])
+        checks.append(
+            {
+                "code": f"leg_{index}_benchmark_spread",
+                "passed": ratio <= limit,
+                "actual": str(ratio),
+                "threshold": str(limit),
+                "message": "The quoted spread must meet the assessment policy.",
+            }
+        )
+    checks.append(
+        {
+            "code": "benchmark_check",
+            "passed": True,
+            "actual": benchmark["rule"],
+            "threshold": "PASS",
+            "message": "The proposal passed the assigned benchmark.",
+        }
+    )
+    failed = [c for c in checks if not c["passed"]]
+    result["checks"] = checks
+    result["blocking_reasons"] = [c["code"] for c in failed]
+    result["remediation"] = [
+        f"{c['code']}: actual={c['actual']}; required={c['threshold']}. {c['message']}"
+        for c in failed
+    ]
+    result["decision"] = "FAIL" if failed else "PASS"
+    result["replaced_checks"] = list(REPLACED_CHECKS)
 
 
 def _get(value: Any, key: str, default: Any = None) -> Any:

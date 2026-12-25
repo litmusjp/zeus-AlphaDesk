@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from apps.api.routes.agent import AgentKeyContext, require_agent_key
 from packages.connected.assessment_policy import AssessmentPolicy
-from packages.connected.benchmark_rules import evaluate_benchmark
+from packages.connected.benchmark_rules import enforce_benchmark, evaluate_benchmark
 from packages.connected.direct_evidence import DirectEvidenceProvider, EvidenceUnavailable
 from packages.connected.managed_review_gate import (
     ManagedQualitySettings,
@@ -44,7 +44,9 @@ _MODES = ("off", "shadow", "enforce")
 _MODE_KEY = ":benchmark_modes"
 
 
-def _benchmark_mode(request: Request, row: ManagedReviewGateRecord, agent_id: str | None) -> tuple[str | None, int]:
+def _benchmark_mode(
+    request: Request, row: ManagedReviewGateRecord, agent_id: str | None
+) -> tuple[str | None, int]:
     if agent_id not in _BENCHMARK_AGENTS:
         return None, 1
     entries = (getattr(row, "agent_quality_settings", None) or {}).get(_MODE_KEY, {})
@@ -53,7 +55,11 @@ def _benchmark_mode(request: Request, row: ManagedReviewGateRecord, agent_id: st
     if agent_id not in entries:
         return ("shadow" if _shadow_role(request, agent_id) else "off"), 1
     entry = entries[agent_id]
-    if not isinstance(entry, dict) or set(entry) != {"mode", "revision"} or entry["mode"] not in _MODES:
+    if (
+        not isinstance(entry, dict)
+        or set(entry) != {"mode", "revision"}
+        or entry["mode"] not in _MODES
+    ):
         raise ValueError("Invalid benchmark mode")
     if type(entry["revision"]) is not int or entry["revision"] < 1:
         raise ValueError("Invalid benchmark revision")
@@ -112,7 +118,9 @@ async def _managed_control(
         mode, mode_revision = _benchmark_mode(request, row, agent_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=503, detail="Managed quality policy is invalid") from None
-    gate = ManagedReviewGate(row.workspace_id, row.assessment_key_id, row.enabled, row.revision, mode, mode_revision)
+    gate = ManagedReviewGate(
+        row.workspace_id, row.assessment_key_id, row.enabled, row.revision, mode, mode_revision
+    )
     return gate, settings, revision
 
 
@@ -175,6 +183,10 @@ async def assessment_policy(
         result["managed_quality_settings"] = _quality_view(
             result["policy_snapshot"], quality, quality_revision
         )
+        if gate.benchmark_mode is not None:
+            result.update(
+                benchmark_mode=gate.benchmark_mode, benchmark_revision=gate.benchmark_revision
+            )
     result.update(_agent_field(request, agent_id if gate else None))
     return result
 
@@ -196,7 +208,9 @@ def _quality_view(
 
 
 @router.get("/option-trade-assessments/managed-benchmark-mode")
-async def read_benchmark_mode(request: Request, response: Response, key: AgentKeyContext = Depends(require_agent_key)) -> dict[str, Any]:
+async def read_benchmark_mode(
+    request: Request, response: Response, key: AgentKeyContext = Depends(require_agent_key)
+) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store, max-age=0"
     agent_id = _requested_agent(request)
     if agent_id not in _BENCHMARK_AGENTS:
@@ -209,22 +223,34 @@ async def read_benchmark_mode(request: Request, response: Response, key: AgentKe
 
 @router.put("/option-trade-assessments/managed-benchmark-mode")
 async def write_benchmark_mode(
-    payload: dict[str, Any], request: Request, key: AgentKeyContext = Depends(require_agent_key),
+    payload: dict[str, Any],
+    request: Request,
+    key: AgentKeyContext = Depends(require_agent_key),
     control_key: str | None = Header(default=None, alias="X-AlphaDesk-Control-Key"),
 ) -> dict[str, Any]:
     agent_id = _requested_agent(request)
     if agent_id not in _BENCHMARK_AGENTS or not control_key:
         raise HTTPException(status_code=403, detail="Scoped benchmark operator required")
-    if (set(payload) != {"mode", "expected_revision"} or payload["mode"] not in _MODES
-            or type(payload["expected_revision"]) is not int or payload["expected_revision"] < 1):
+    if (
+        set(payload) != {"mode", "expected_revision"}
+        or payload["mode"] not in _MODES
+        or type(payload["expected_revision"]) is not int
+        or payload["expected_revision"] < 1
+    ):
         raise HTTPException(status_code=422, detail="Invalid benchmark mode or revision")
     async with request.app.state.database.sessions.begin() as session:
-        row = await session.scalar(select(ManagedReviewGateRecord).where(
-            ManagedReviewGateRecord.workspace_id == key.workspace_id,
-            ManagedReviewGateRecord.assessment_key_id == key.key_id,
-        ).with_for_update())
+        row = await session.scalar(
+            select(ManagedReviewGateRecord)
+            .where(
+                ManagedReviewGateRecord.workspace_id == key.workspace_id,
+                ManagedReviewGateRecord.assessment_key_id == key.key_id,
+            )
+            .with_for_update()
+        )
         if row is None or row.control_key_hash != hash_agent_key(control_key):
-            raise HTTPException(status_code=403, detail="Control credential is not bound to this managed connection")
+            raise HTTPException(
+                status_code=403, detail="Control credential is not bound to this managed connection"
+            )
         try:
             _stored_quality(row, agent_id)
             mode, revision = _benchmark_mode(request, row, agent_id)
@@ -235,9 +261,13 @@ async def write_benchmark_mode(
         if mode != payload["mode"]:
             revision += 1
             overrides = getattr(row, "agent_quality_settings", None) or {}
-            row.agent_quality_settings = {**overrides, _MODE_KEY: {
-                **overrides.get(_MODE_KEY, {}), agent_id: {"mode": payload["mode"], "revision": revision}
-            }}
+            row.agent_quality_settings = {
+                **overrides,
+                _MODE_KEY: {
+                    **overrides.get(_MODE_KEY, {}),
+                    agent_id: {"mode": payload["mode"], "revision": revision},
+                },
+            }
             row.updated_at = datetime.now(UTC)
     return {"agent_id": agent_id, "mode": payload["mode"], "revision": revision}
 
@@ -468,7 +498,7 @@ def _shadow_receipt(role: str, trade: TradeRequest, snapshot: Any, evidence: Any
                     delta = exact[0].quote.greeks.delta
                     sources["delta"] = evidence.greeks_source or "alpaca_option_snapshot"
                     sources["greeks_at"] = greeks_at.isoformat() if greeks_at else "unknown"
-        return evaluate_benchmark(
+        receipt = evaluate_benchmark(
             agent_id=role,
             session_dates=snapshot.session_dates,
             spy_bars=snapshot.spy_bars,
@@ -478,6 +508,8 @@ def _shadow_receipt(role: str, trade: TradeRequest, snapshot: Any, evidence: Any
             sources=sources,
             as_of=snapshot.session,
         )
+        receipt["as_of_session"] = snapshot.session
+        return receipt
     except Exception:
         # Shadow telemetry cannot withhold or rewrite the authoritative assessment.
         return default
@@ -507,7 +539,7 @@ async def assess_option_trade(
     shadow_role = _shadow_role(request, agent_id) if gate is not None else None
     if gate and gate.benchmark_mode == "off":
         shadow_role = None
-    if gate and gate.benchmark_mode == "shadow":
+    if gate and gate.benchmark_mode in ("shadow", "enforce"):
         shadow_role = "barometer" if agent_id == "5fb05d75" else "yardstick"
     shadow_provider: Any = None
     shadow_evidence: Any = None
@@ -518,6 +550,7 @@ async def assess_option_trade(
         used_policy: AssessmentPolicy = policy,
         used_quality: ManagedQualitySettings | None = quality,
         used_revision: int = quality_revision,
+        used_gate: ManagedReviewGate | None = gate,
     ) -> dict[str, Any]:
         if _AGENT_HEADER in request.headers:
             result.update(_agent_field(request, agent_id if gate else None))
@@ -525,19 +558,23 @@ async def assess_option_trade(
                 result["managed_quality_settings"] = _quality_view(
                     used_policy.model_dump(mode="json"), used_quality, used_revision
                 )
-        if gate and gate.benchmark_mode is not None:
-            result["benchmark_mode"] = gate.benchmark_mode
+        if used_gate and used_gate.benchmark_mode is not None:
+            result["benchmark_mode"] = used_gate.benchmark_mode
+            result["benchmark_revision"] = used_gate.benchmark_revision
             result["replaced_checks"] = []
-        if shadow_role is not None:
-            result["benchmark_check"] = _shadow_receipt(
-                shadow_role, trade, shadow_snapshot, shadow_evidence
-            )
+        if shadow_role is not None and used_gate == gate:
+            check = _shadow_receipt(shadow_role, trade, shadow_snapshot, shadow_evidence)
+            if gate and gate.benchmark_mode == "enforce":
+                check.update(
+                    agent_id=agent_id,
+                    assessment_id=result["assessment_id"],
+                    trade_fingerprint=result["trade_fingerprint"],
+                    observed_at=result["observed_at"],
+                )
+                enforce_benchmark(result, check)
+            result["benchmark_check"] = check
         return result
 
-    if gate and gate.benchmark_mode == "enforce":
-        return scoped(managed_assessment(
-            unavailable(trade, policy, "benchmark_enforcement_unavailable"), gate, evaluated=False
-        ))
     if gate and gate.enabled:
         result = managed_assessment(
             unavailable(trade, policy, "human_approval_required"), gate, evaluated=False
@@ -578,9 +615,12 @@ async def assess_option_trade(
             return scoped(value)
         if current_gate.enabled:
             return scoped(managed_assessment(result, current_gate, evaluated=evaluated))
-        if (current_quality_revision != quality_revision or current_quality != quality
-                or current_gate.benchmark_mode != gate.benchmark_mode
-                or current_gate.benchmark_revision != gate.benchmark_revision):
+        if (
+            current_quality_revision != quality_revision
+            or current_quality != quality
+            or current_gate.benchmark_mode != gate.benchmark_mode
+            or current_gate.benchmark_revision != gate.benchmark_revision
+        ):
             current_policy = await standalone_policy(request, key, current_quality)
             changed = unavailable(trade, current_policy, "managed_quality_policy_changed")
             changed["blocking_reasons"] = ["managed_quality_policy_changed"]
@@ -589,7 +629,9 @@ async def assess_option_trade(
             ]
             value = managed_assessment(changed, current_gate, evaluated=False)
             value["policy_version"] += f":quality:{current_quality_revision}"
-            return scoped(value, current_policy, current_quality, current_quality_revision)
+            return scoped(
+                value, current_policy, current_quality, current_quality_revision, current_gate
+            )
         value = managed_assessment(result, current_gate, evaluated=evaluated)
         value["policy_version"] += f":quality:{quality_revision}"
         return scoped(value)
@@ -672,7 +714,10 @@ async def assess_option_trade(
         or (shadow_role == "barometer" and len(getattr(shadow_snapshot, "vix_bars", ()) or ()) < 11)
         or not getattr(shadow_snapshot, "spy_bars", None)
     ):
-        budget = min(_SHADOW_WAIT_SECONDS, deadline - loop.time())
+        budget = min(
+            3.0 if gate and gate.benchmark_mode == "enforce" else _SHADOW_WAIT_SECONDS,
+            deadline - loop.time(),
+        )
         if budget > 0:
             try:
                 shadow_snapshot = await asyncio.wait_for(
@@ -685,4 +730,11 @@ async def assess_option_trade(
                     shadow_snapshot = shadow_provider.get_benchmark_inputs()
                 except Exception:
                     pass
+    if gate and gate.benchmark_mode == "enforce" and shadow_provider is not None:
+        # The provider validates the calendar and session again, including a close
+        # that occurred while market evidence was being gathered.
+        try:
+            shadow_snapshot = shadow_provider.get_benchmark_inputs()
+        except Exception:
+            shadow_snapshot = None
     return await finalize(result, evaluated=evaluated)
